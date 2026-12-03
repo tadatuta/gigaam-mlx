@@ -114,6 +114,33 @@ gigaam-mlx recording.mkv --model-type v3_ctc
 
 Outputs `.srt` (subtitles), `.txt` (plain text), and optionally `.json` (segments + word-level timestamps). Model weights download automatically on first run.
 
+### Long recordings and memory
+
+The CLI, `transcribe_file()`, and `transcribe()` process files without loading the
+entire decoded waveform into RAM. No extra flag is required:
+
+```bash
+gigaam-mlx recording.mkv --word-timestamps --format all
+```
+
+By default, ffmpeg audio is consumed incrementally in silence-aware chunks of up
+to 20 seconds. ASR batches hold at most `batch_size` chunks (default: 4), sorted
+by length within each batch instead of across the entire recording. Word times
+remain relative to the original recording. Output files are written only after
+successful transcription.
+
+With `--vad`, decoded 16 kHz mono int16 PCM is first spooled to an automatically
+removed temporary file (about 115 MB per hour, using the system temporary
+directory / `TMPDIR`). VAD reads windows in batches (`vad_batch_size`, default:
+32 ten-second windows); ASR then reads only the selected segments, up to 30
+seconds each. This preserves the existing global VAD boundaries without keeping
+the waveform in RAM, but requires enough temporary disk space and completes the
+VAD pass before ASR begins. VAD probabilities/segment metadata and the accumulated
+transcript still grow with recording length; model memory is additional.
+
+`load_audio()` remains a convenience API that loads the entire waveform. The
+separate real-time `create_stream()` API is unchanged.
+
 ## Performance
 
 MacBook Pro M2 Max, 19-second dense Russian speech chunk (295 chars, avg of 3 warmed-up runs):

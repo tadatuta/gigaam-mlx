@@ -1,13 +1,14 @@
 """Pure-MLX Conformer Voice Activity Detection (GigaAM-VAD) and segmentation."""
 
 import math
+from collections.abc import Callable, Iterator
 from typing import List, Optional, Tuple
 
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
-from .audio import HOP_LENGTH, N_MELS, SAMPLE_RATE, WIN_LENGTH, compute_mel
+from .audio import HOP_LENGTH, N_MELS, SAMPLE_RATE, WIN_LENGTH, _decoded_audio_file, compute_mel
 from .model import CTCHead, ConformerEncoder
 
 VAD_CKPT_URL = "https://cdn.chatwm.opensmodel.sberdevices.ru/GigaAM/vad.ckpt"
@@ -54,10 +55,19 @@ class GigaAMVADMLX(nn.Module):
         wav = np.ascontiguousarray(audio, dtype=np.float32)
         if wav.ndim != 1:
             raise ValueError(f"Expected 1D mono audio, got shape {wav.shape}")
-        if wav.size < WIN_LENGTH:
-            return np.empty(0, dtype=np.float32)
+        return self._speech_probs_from_reader(
+            lambda start, count: wav[start : start + count], wav.size, batch_size
+        )
 
-        frames = (wav.size - WIN_LENGTH) // HOP_LENGTH + 1
+    def _speech_probs_from_reader(
+        self, read: Callable[[int, int], np.ndarray], total_samples: int, batch_size: int
+    ) -> np.ndarray:
+        """Shared window grid for in-memory and disk-backed audio (including overlap)."""
+        if batch_size < 1:
+            raise ValueError(f"batch_size must be >= 1, got {batch_size}")
+        if total_samples < WIN_LENGTH:
+            return np.empty(0, dtype=np.float32)
+        frames = (total_samples - WIN_LENGTH) // HOP_LENGTH + 1
         step_samples = self.subsampling_factor * HOP_LENGTH
         window_steps = round(self.window_sec * SAMPLE_RATE / step_samples)
         window = window_steps * self.subsampling_factor
@@ -67,7 +77,7 @@ class GigaAMVADMLX(nn.Module):
             sample_start = start * HOP_LENGTH
             sample_count = (count - 1) * HOP_LENGTH + WIN_LENGTH
             return compute_mel(
-                wav[sample_start : sample_start + sample_count], sr=SAMPLE_RATE
+                read(sample_start, sample_count), sr=SAMPLE_RATE
             )
 
         probs: List[np.ndarray] = []
@@ -184,7 +194,27 @@ def segment_audio_vad(
         return []
 
     probs = vad_model.speech_probs(wav, batch_size=vad_batch_size)
-    step_sec = vad_model.step_sec
+    return _segments_from_probs(
+        probs, vad_model.step_sec, total_samples, sr, merge_gap, pad,
+        strict_limit_duration, threshold, neg_threshold,
+        min_speech_duration, min_silence_duration,
+    )
+
+
+def _segments_from_probs(
+    probs: np.ndarray,
+    step_sec: float,
+    total_samples: int,
+    sr: int = SAMPLE_RATE,
+    merge_gap: float = 0.7,
+    pad: float = 0.2,
+    strict_limit_duration: float = 30.0,
+    threshold: float = 0.5,
+    neg_threshold: float = 0.35,
+    min_speech_duration: float = 0.1,
+    min_silence_duration: float = 0.1,
+) -> List[dict]:
+    """Apply the same global VAD boundaries regardless of the audio storage."""
     total = total_samples / sr
 
     speech = speech_timestamps(
@@ -251,3 +281,25 @@ def segment_audio_vad(
             }
         )
     return chunks
+
+
+def iter_vad_audio_chunks(
+    path: str, vad_model: GigaAMVADMLX, vad_batch_size: int = 32
+) -> Iterator[tuple[np.ndarray, dict]]:
+    """Keep PCM on temporary disk storage while preserving global VAD boundaries.
+
+    Only VAD probabilities/segment metadata scale with recording length in RAM;
+    waveform reads are bounded by the VAD batch or the 30-second ASR segment.
+    """
+    if vad_batch_size < 1:
+        raise ValueError(f"vad_batch_size must be >= 1, got {vad_batch_size}")
+    with _decoded_audio_file(path) as audio:
+        probs = vad_model._speech_probs_from_reader(
+            audio.read, audio.total_samples, vad_batch_size
+        )
+        chunks = _segments_from_probs(probs, vad_model.step_sec, audio.total_samples)
+        del probs
+        for chunk in chunks:
+            yield audio.read(
+                chunk["start_sample"], chunk["end_sample"] - chunk["start_sample"]
+            ), chunk

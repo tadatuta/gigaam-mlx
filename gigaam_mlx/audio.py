@@ -2,6 +2,10 @@
 
 import shutil
 import subprocess
+import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
+from typing import BinaryIO
 
 import numpy as np
 
@@ -124,3 +128,96 @@ def split_audio(
         start = end
 
     return chunks
+
+
+@contextmanager
+def _open_audio_stream(path: str, sr: int = SAMPLE_RATE) -> Iterator[BinaryIO]:
+    """Decode PCM incrementally; close/terminate ffmpeg on errors or early exit."""
+    if not shutil.which("ffmpeg"):
+        raise RuntimeError("ffmpeg not found. Install it: brew install ffmpeg (macOS)")
+    cmd = [
+        "ffmpeg", "-nostdin", "-loglevel", "error", "-threads", "0",
+        "-i", path, "-vn", "-sn", "-dn", "-f", "s16le", "-ac", "1",
+        "-acodec", "pcm_s16le", "-ar", str(sr), "-",
+    ]
+    # stderr must not fill a pipe while stdout is being consumed.
+    with tempfile.TemporaryFile() as errors:
+        process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=errors)
+        try:
+            yield process.stdout
+            if process.wait() != 0:
+                errors.seek(0)
+                message = errors.read(2000).decode("utf-8", errors="replace")
+                raise RuntimeError(f"ffmpeg failed to load audio: {message}")
+        finally:
+            process.stdout.close()
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+
+
+def iter_audio_chunks(
+    path: str, max_chunk_sec: float = 20.0, sr: int = SAMPLE_RATE
+) -> Iterator[tuple[np.ndarray, dict]]:
+    """Read at most one silence-split chunk plus a lookahead sample at a time."""
+    if not np.isfinite(max_chunk_sec) or max_chunk_sec <= 0 or sr <= 0:
+        raise ValueError("Chunk duration and sample rate must be positive")
+    chunk_samples = int(max_chunk_sec * sr)
+    if chunk_samples < 1:
+        raise ValueError("Chunk duration must be at least one sample")
+    with _open_audio_stream(path, sr) as stream:
+        pending = bytearray()
+        offset = 0
+        eof = False
+        capacity = (chunk_samples + 1) * 2
+        while True:
+            while not eof and len(pending) < capacity:
+                data = stream.read(capacity - len(pending))
+                if data:
+                    pending.extend(data)
+                else:
+                    eof = True
+            if not pending:
+                break
+            if len(pending) % 2:
+                raise RuntimeError("ffmpeg returned an incomplete PCM sample")
+            audio = np.frombuffer(pending, dtype="<i2").astype(np.float32) / 32768.0
+            count = split_audio(audio, max_chunk_sec=max_chunk_sec, sr=sr)[0]["end_sample"]
+            chunk = {
+                "start_sample": offset,
+                "end_sample": offset + count,
+                "start_sec": offset / sr,
+                "end_sec": (offset + count) / sr,
+            }
+            del pending[:count * 2]
+            yield audio[:count], chunk
+            offset += count
+
+
+class _PCMFile:
+    """Seekable disk-backed mono int16 audio; only requested slices become arrays."""
+
+    def __init__(self, file: BinaryIO):
+        self.file = file
+        size = file.seek(0, 2)
+        if size % 2:
+            raise RuntimeError("ffmpeg returned an incomplete PCM sample")
+        self.total_samples = size // 2
+
+    def read(self, start: int, count: int) -> np.ndarray:
+        self.file.seek(start * 2)
+        data = self.file.read(count * 2)
+        return np.frombuffer(data, dtype="<i2").astype(np.float32) / 32768.0
+
+
+@contextmanager
+def _decoded_audio_file(path: str) -> Iterator[_PCMFile]:
+    """Spool PCM to temporary disk storage for VAD's global segmentation pass."""
+    with tempfile.TemporaryFile() as file:
+        with _open_audio_stream(path) as stream:
+            shutil.copyfileobj(stream, file, length=1024 * 1024)
+        yield _PCMFile(file)

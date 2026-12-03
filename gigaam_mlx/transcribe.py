@@ -4,17 +4,18 @@ import argparse
 import json
 import os
 import time
+from contextlib import closing
 from typing import Optional, Sequence, Union
 import warnings
 
 import mlx.core as mx
 import numpy as np
 
-from .audio import WIN_LENGTH, compute_mel, load_audio, split_audio
+from .audio import SAMPLE_RATE, WIN_LENGTH, compute_mel, iter_audio_chunks
 from .language import LanguageEmbedding, LanguageSpec
 from .model import GigaAMMLX
 from .timestamps import compute_frame_shift, frames_to_words
-from .vad import GigaAMVADMLX, segment_audio_vad
+from .vad import GigaAMVADMLX, iter_vad_audio_chunks
 from .zapformer import GigaAMMultilingualV2MLX, GigaAMv4MLX
 
 MODEL_CHOICES = [
@@ -122,6 +123,47 @@ def _build_segment(
     return seg
 
 
+def _transcribe_batch(
+    prepared: list[tuple[dict, np.ndarray]],
+    model,
+    tokenizer,
+    word_timestamps: bool,
+    encode_kwargs: dict,
+) -> list[dict]:
+    """Infer a bounded batch and return segments in recording order."""
+    prepared = sorted(prepared, key=lambda item: item[1].shape[0], reverse=True)
+    if len(prepared) == 1:
+        _, mel = prepared[0]
+        encoded, seq_len = model.encode(mx.array(mel[np.newaxis]), **encode_kwargs)
+        mx.eval(encoded)
+        seq_lens = [int(seq_len)]
+        decoded = [model.decode_with_timestamps(encoded, seq_lens[0])]
+    else:
+        mel_lens = [m.shape[0] for _, m in prepared]
+        max_t = max(mel_lens)
+        pad_t = ((max_t + MEL_BUCKET_FRAMES - 1) // MEL_BUCKET_FRAMES) * MEL_BUCKET_FRAMES
+        n_mels = prepared[0][1].shape[1]
+        batch_np = np.zeros((len(prepared), pad_t, n_mels), dtype=np.float32)
+        for j, (_, mel) in enumerate(prepared):
+            batch_np[j, : mel.shape[0], :] = mel
+        encoded, out_lens = model.encode(
+            mx.array(batch_np),
+            lengths=mx.array(mel_lens, dtype=mx.int32),
+            **encode_kwargs,
+        )
+        mx.eval(encoded, out_lens)
+        seq_lens = [int(v) for v in out_lens.tolist()]
+        decoded = model.decode_batch(encoded, seq_lens)
+
+    segments = []
+    for (chunk, _), (tokens, frames), seq_len in zip(prepared, decoded, seq_lens):
+        seg = _build_segment(chunk, tokens, frames, seq_len, tokenizer, word_timestamps)
+        if seg is not None:
+            segments.append(seg)
+    segments.sort(key=lambda seg: seg["start"])
+    return segments
+
+
 def transcribe_file(
     audio_path: str,
     model: Optional[Union[GigaAMMLX, GigaAMv4MLX, GigaAMMultilingualV2MLX]] = None,
@@ -139,7 +181,11 @@ def transcribe_file(
     language: Optional[LanguageSpec] = None,
 ) -> list[dict]:
     """
-    Transcribe an audio or video file.
+    Transcribe a file without loading its entire waveform into RAM.
+
+    Audio/mel buffering is bounded by chunk duration and batch sizes. VAD uses
+    temporary disk storage for PCM to preserve global segmentation; its frame
+    probabilities and the returned transcript still scale with recording length.
 
     Args:
         audio_path: Path to audio/video file
@@ -162,6 +208,10 @@ def transcribe_file(
     """
     if batch_size < 1:
         raise ValueError(f"batch_size must be >= 1, got {batch_size}")
+    if vad_batch_size < 1:
+        raise ValueError(f"vad_batch_size must be >= 1, got {vad_batch_size}")
+    if not np.isfinite(max_chunk_sec) or max_chunk_sec * SAMPLE_RATE < 1:
+        raise ValueError("max_chunk_sec must be finite and at least one sample")
 
     if language is not None:
         if model is None:
@@ -199,112 +249,49 @@ def transcribe_file(
         model.encode_language(language, 1)  # type: ignore[union-attr]
     encode_kwargs = {"language": language} if (has_lang and language is not None) else {}
 
-    log(f"Loading audio: {os.path.basename(audio_path)}")
-    audio = load_audio(audio_path)
-    log(f"Audio: {len(audio) / 16000:.1f}s")
-
     if vad_inst is not None:
-        chunks = segment_audio_vad(audio, vad_inst, vad_batch_size=vad_batch_size)
-        log(f"VAD split into {len(chunks)} speech segments")
+        log(f"Decoding audio to temporary disk storage for VAD: {os.path.basename(audio_path)}")
+        chunks = iter_vad_audio_chunks(audio_path, vad_inst, vad_batch_size=vad_batch_size)
     else:
-        chunks = split_audio(audio, max_chunk_sec=max_chunk_sec)
-        log(f"Split into {len(chunks)} chunks")
-
-    valid_chunks: list[tuple[int, dict]] = []
-    for orig_idx, chunk in enumerate(chunks):
-        chunk_audio = audio[chunk["start_sample"]:chunk["end_sample"]]
-        if len(chunk_audio) < WIN_LENGTH or float(np.max(np.abs(chunk_audio))) < 1e-4:
-            continue
-        valid_chunks.append((orig_idx, chunk))
+        log(f"Streaming audio: {os.path.basename(audio_path)} (chunks <= {max_chunk_sec:g}s)")
+        chunks = iter_audio_chunks(audio_path, max_chunk_sec=max_chunk_sec)
 
     t0 = time.time()
-    completed: list[tuple[int, dict]] = []
+    segments: list[dict] = []
+    prepared: list[tuple[dict, np.ndarray]] = []
+    processed = 0
 
-    if batch_size == 1:
-        for i, (orig_idx, chunk) in enumerate(valid_chunks):
-            chunk_audio = audio[chunk["start_sample"]:chunk["end_sample"]]
-            mel = compute_mel(chunk_audio)
-            if mel.shape[0] == 0:
-                continue
-            mel_mx = mx.array(mel[np.newaxis])
-
-            encoded, seq_len = model.encode(mel_mx, **encode_kwargs)
-            mx.eval(encoded)
-            tokens, frames = model.decode_with_timestamps(encoded, int(seq_len))
-            seg = _build_segment(chunk, tokens, frames, int(seq_len), tokenizer, word_timestamps)
-            if seg is not None:
-                completed.append((orig_idx, seg))
-                log(
-                    f"  [{format_srt_time(seg['start'])} -> "
-                    f"{format_srt_time(seg['end'])}] {seg['text']}"
-                )
-
-            if verbose and (i + 1) % 10 == 0:
-                log(f"  ... {i + 1}/{len(valid_chunks)} chunks")
-            if (i + 1) % 16 == 0 and mx.get_cache_memory() > _MAX_CACHE_BYTES:
-                mx.clear_cache()
-    else:
-        ordered = sorted(
-            valid_chunks,
-            key=lambda item: item[1]["end_sample"] - item[1]["start_sample"],
-            reverse=True,
+    def finish_batch() -> None:
+        nonlocal processed
+        batch_segments = _transcribe_batch(
+            prepared, model, tokenizer, word_timestamps, encode_kwargs
         )
-        processed = 0
-        for b_start in range(0, len(ordered), batch_size):
-            batch_items = ordered[b_start : b_start + batch_size]
-            prepared: list[tuple[int, dict, np.ndarray]] = []
-            for orig_idx, chunk in batch_items:
-                mel = compute_mel(audio[chunk["start_sample"]:chunk["end_sample"]])
+        processed += len(prepared)
+        prepared.clear()
+        segments.extend(batch_segments)
+        for seg in batch_segments:
+            log(
+                f"  [{format_srt_time(seg['start'])} -> "
+                f"{format_srt_time(seg['end'])}] {seg['text']}"
+            )
+        if mx.get_cache_memory() > _MAX_CACHE_BYTES:
+            mx.clear_cache()
+
+    with closing(chunks):
+        for i, (chunk_audio, chunk) in enumerate(chunks, 1):
+            if len(chunk_audio) >= WIN_LENGTH and float(np.max(np.abs(chunk_audio))) >= 1e-4:
+                mel = compute_mel(chunk_audio)
                 if mel.shape[0] > 0:
-                    prepared.append((orig_idx, chunk, mel))
-            if not prepared:
-                continue
+                    prepared.append((chunk, mel))
+                del mel
+            del chunk_audio
+            if len(prepared) == batch_size:
+                finish_batch()
+            if i % max(batch_size * 4, 16) == 0:
+                log(f"  ... {processed} chunks transcribed, {chunk['end_sec']:.1f}s scanned")
+        if prepared:
+            finish_batch()
 
-            if len(prepared) == 1:
-                orig_idx, chunk, mel = prepared[0]
-                mel_mx = mx.array(mel[np.newaxis])
-                encoded, seq_len = model.encode(mel_mx, **encode_kwargs)
-                mx.eval(encoded)
-                seq_lens = [int(seq_len)]
-                decoded = [model.decode_with_timestamps(encoded, seq_lens[0])]
-            else:
-                mel_lens = [m.shape[0] for _, _, m in prepared]
-                max_t = max(mel_lens)
-                pad_t = ((max_t + MEL_BUCKET_FRAMES - 1) // MEL_BUCKET_FRAMES) * MEL_BUCKET_FRAMES
-                n_mels = prepared[0][2].shape[1]
-                batch_np = np.zeros((len(prepared), pad_t, n_mels), dtype=np.float32)
-                for j, (_, _, m) in enumerate(prepared):
-                    batch_np[j, : m.shape[0], :] = m
-                encoded, out_lens = model.encode(
-                    mx.array(batch_np),
-                    lengths=mx.array(mel_lens, dtype=mx.int32),
-                    **encode_kwargs,
-                )
-                mx.eval(encoded, out_lens)
-                seq_lens = [int(v) for v in out_lens.tolist()]
-                decoded = model.decode_batch(encoded, seq_lens)
-
-            for (orig_idx, chunk, _), (tokens, frames), seq_len in zip(prepared, decoded, seq_lens):
-                seg = _build_segment(chunk, tokens, frames, seq_len, tokenizer, word_timestamps)
-                if seg is not None:
-                    completed.append((orig_idx, seg))
-
-            if mx.get_cache_memory() > _MAX_CACHE_BYTES:
-                mx.clear_cache()
-
-            processed += len(prepared)
-            if verbose and processed % max(batch_size * 4, 16) < len(prepared):
-                log(f"  ... {processed}/{len(valid_chunks)} chunks")
-
-        completed.sort(key=lambda item: item[0])
-        if verbose:
-            for _, seg in completed:
-                log(
-                    f"  [{format_srt_time(seg['start'])} -> "
-                    f"{format_srt_time(seg['end'])}] {seg['text']}"
-                )
-
-    segments = [seg for _, seg in completed]
     elapsed = time.time() - t0
     log(f"Transcribed in {elapsed:.1f}s ({len(segments)} segments)")
     return segments
